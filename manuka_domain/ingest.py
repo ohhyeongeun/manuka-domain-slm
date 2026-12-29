@@ -13,7 +13,6 @@ import html
 import json
 import os
 import re
-import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -65,7 +64,7 @@ class ECOSSeriesSpec:
     unit: str = ""
 
 
-DEFAULT_ECOS_SERIES: Tuple_ECOS = (
+DEFAULT_ECOS_SERIES: Sequence[ECOSSeriesSpec] = (
     ECOSSeriesSpec(stat_code="722Y001", item_code="0101000", cycle="M", name="한국은행 기준금리", unit="%"),
     ECOSSeriesSpec(stat_code="731Y001", item_code="0000001", cycle="M", name="원/달러 환율(종가)", unit="원"),
     ECOSSeriesSpec(stat_code="901Y009", item_code="0", cycle="M", name="소비자물가지수(총지수)", unit="2020=100"),

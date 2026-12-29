@@ -1,4 +1,4 @@
-"""Automated ingestion pipeline for OpenDART, BOK ECOS, and public OSINT RSS/Atom feeds.
+"""Automated ingestion pipeline for OpenDART, BOK ECOS, and public Finance/OSINT RSS/Atom feeds.
 
 Zero external dependencies beyond Python's standard library. Fetched records are
 normalized into ``manuka_domain.rag.Document`` instances, deduplicated, optionally
@@ -85,6 +85,65 @@ class RSSFeedSpec:
             evaluate_admiralty_code(self.admiralty_code)
 
 
+KOREAN_FINANCE_FEEDS: Sequence[RSSFeedSpec] = (
+    RSSFeedSpec(
+        name="금융위원회 보도자료",
+        url="https://www.fsc.go.kr/about/fsc_bbs_rss/?fid=0111",
+        domain=DomainType.FINANCE.value,
+        admiralty_code="",
+    ),
+    RSSFeedSpec(
+        name="금융위원회 보도설명",
+        url="https://www.fsc.go.kr/about/fsc_bbs_rss/?fid=0112",
+        domain=DomainType.FINANCE.value,
+        admiralty_code="",
+    ),
+    RSSFeedSpec(
+        name="한국은행 보도자료",
+        url="https://www.bok.or.kr/portal/bbs/P0000559/news.rss?menuNo=200690",
+        domain=DomainType.FINANCE.value,
+        admiralty_code="",
+    ),
+    RSSFeedSpec(
+        name="한국은행 금융시장 동향",
+        url="https://www.bok.or.kr/portal/bbs/P0002017/news.rss?menuNo=200365",
+        domain=DomainType.FINANCE.value,
+        admiralty_code="",
+    ),
+    RSSFeedSpec(
+        name="한국은행 경제전망보고서",
+        url="https://www.bok.or.kr/portal/bbs/P0002359/news.rss?menuNo=200443",
+        domain=DomainType.FINANCE.value,
+        admiralty_code="",
+    ),
+)
+
+KOREAN_OSINT_FEEDS: Sequence[RSSFeedSpec] = (
+    RSSFeedSpec(
+        name="통일부 보도자료",
+        url="https://unikorea.go.kr/web/unikorea/rss/bbs_0000000000000004",
+        domain=DomainType.OSINT.value,
+        admiralty_code="A2",
+    ),
+    RSSFeedSpec(
+        name="통일부 공지사항",
+        url="https://unikorea.go.kr/web/unikorea/rss/bbs_0000000000000001",
+        domain=DomainType.OSINT.value,
+        admiralty_code="A2",
+    ),
+    RSSFeedSpec(
+        name="외교부 보도자료",
+        url="https://www.mofa.go.kr/www/brd/rss.do?brdId=235",
+        domain=DomainType.OSINT.value,
+        admiralty_code="A2",
+    ),
+)
+
+KOREAN_PUBLIC_FEEDS: Sequence[RSSFeedSpec] = (
+    *KOREAN_FINANCE_FEEDS,
+    *KOREAN_OSINT_FEEDS,
+)
+
 DEFAULT_OSINT_FEEDS: Sequence[RSSFeedSpec] = (
     RSSFeedSpec(
         name="UN News - Peace and Security",
@@ -105,6 +164,30 @@ DEFAULT_OSINT_FEEDS: Sequence[RSSFeedSpec] = (
         admiralty_code="B2",
     ),
 )
+
+ALL_DEFAULT_FEEDS: Sequence[RSSFeedSpec] = (
+    *KOREAN_PUBLIC_FEEDS,
+    *DEFAULT_OSINT_FEEDS,
+)
+
+FEED_PRESETS: Dict[str, Sequence[RSSFeedSpec]] = {
+    "all": ALL_DEFAULT_FEEDS,
+    "kr_public": KOREAN_PUBLIC_FEEDS,
+    "kr_finance": KOREAN_FINANCE_FEEDS,
+    "kr_osint": KOREAN_OSINT_FEEDS,
+    "global_osint": DEFAULT_OSINT_FEEDS,
+    "finance": KOREAN_FINANCE_FEEDS,
+    "osint": (*KOREAN_OSINT_FEEDS, *DEFAULT_OSINT_FEEDS),
+}
+
+
+def get_feed_presets(preset: str = "all") -> List[RSSFeedSpec]:
+    """Return a list of RSSFeedSpec entries for a named preset."""
+    key = preset.strip().lower()
+    if key not in FEED_PRESETS:
+        valid = ", ".join(sorted(FEED_PRESETS.keys()))
+        raise ValueError(f"Unknown RSS preset {preset!r}. Expected one of: {valid}")
+    return list(FEED_PRESETS[key])
 
 
 class DARTFetcher:
@@ -280,11 +363,11 @@ class ECOSFetcher:
 
 
 class OSINTRSSFetcher:
-    """Fetches and parses public RSS 2.0 and Atom XML feeds for OSINT/Finance RAG."""
+    """Fetches and parses public RSS 2.0 and Atom XML feeds for Finance & OSINT RAG."""
 
     def __init__(
         self,
-        feeds: Sequence[RSSFeedSpec] = DEFAULT_OSINT_FEEDS,
+        feeds: Sequence[RSSFeedSpec] = ALL_DEFAULT_FEEDS,
         http_fetch: FetchFunc = default_http_fetch,
         timeout: float = 15.0,
     ) -> None:
@@ -368,6 +451,9 @@ class OSINTRSSFetcher:
         return docs, errors
 
 
+PublicRSSFetcher = OSINTRSSFetcher
+
+
 @dataclass
 class IngestionReport:
     """Summary of a pipeline execution across all configured sources."""
@@ -379,7 +465,7 @@ class IngestionReport:
 
 
 class IngestionPipeline:
-    """Coordinates DART, ECOS, and OSINT RSS fetchers with deduplication and RAG indexing."""
+    """Coordinates DART, ECOS, and public RSS fetchers with deduplication and RAG indexing."""
 
     def __init__(
         self,
@@ -421,7 +507,7 @@ class IngestionPipeline:
         if self.osint_rss is not None:
             rss_docs, rss_errors = self.osint_rss.fetch(limit_per_feed=rss_limit)
             collected.extend(rss_docs)
-            counts["OSINT RSS"] = len(rss_docs)
+            counts["Public RSS"] = len(rss_docs)
             errors.update(rss_errors)
 
         unique_docs: List[Document] = []
@@ -509,13 +595,19 @@ def load_documents_jsonl(path: Path) -> List[Document]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Collect OpenDART, BOK ECOS, and public OSINT RSS feeds into a HybridRAG JSONL corpus."
+        description="Collect OpenDART, BOK ECOS, and public Finance/OSINT RSS feeds into a HybridRAG JSONL corpus."
     )
     parser.add_argument("--out", type=Path, default=Path("data/rag_corpus.jsonl"))
     parser.add_argument("--dart-days", type=int, default=7)
     parser.add_argument("--dart-limit", type=int, default=20)
     parser.add_argument("--ecos-months", type=int, default=6)
     parser.add_argument("--rss-limit", type=int, default=10)
+    parser.add_argument(
+        "--rss-preset",
+        choices=sorted(FEED_PRESETS.keys()),
+        default="all",
+        help="RSS preset group (default: all = KR public Finance/OSINT + Global OSINT)",
+    )
     parser.add_argument("--skip-dart", action="store_true")
     parser.add_argument("--skip-ecos", action="store_true")
     parser.add_argument("--skip-rss", action="store_true")
@@ -524,7 +616,7 @@ def main() -> None:
     pipeline = IngestionPipeline(
         dart=None if args.skip_dart else DARTFetcher(),
         ecos=None if args.skip_ecos else ECOSFetcher(),
-        osint_rss=None if args.skip_rss else OSINTRSSFetcher(),
+        osint_rss=None if args.skip_rss else OSINTRSSFetcher(feeds=get_feed_presets(args.rss_preset)),
     )
     rag = HybridRAG()
     if args.out.exists():

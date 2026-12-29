@@ -24,9 +24,9 @@
 | :--- | :--- | :--- |
 | **어텐션 / 문맥** | MHA (`n_kv_heads == n_heads`), 512 토큰, 단일 턴 | **GQA (`n_kv_heads < n_heads`)**, 최대 **2048 토큰(NTK RoPE 스케일링)**, **Multi-turn** |
 | **도메인 적응** | 전체 가중치 SFT | 외부 의존성 없는 **순수 PyTorch `LoRALinear` 주입·병합(`merge_lora`)** + 3B~8B용 **QLoRA 브리지** |
-| **지식 근거성** | 모델 가중치 단독 생성 | **Hybrid RAG (BM25 + TF-IDF Cosine)** + **OpenDART · BOK ECOS · OSINT RSS 자동 수집기** |
+| **지식 근거성** | 모델 가중치 단독 생성 | **Hybrid RAG (BM25 + TF-IDF Cosine)** + **OpenDART · BOK ECOS · 국내 공공기관(금융위·한은·통일부·외교부) & 해외 OSINT RSS 자동 수집기** |
 | **도메인 프로토콜** | 일상 구어체 응답 | **Finance**: 공시/지표·리스크 분리 + 비투자자문 면책<br>**OSINT**: **NATO Admiralty Code(A1~F6)** 검증 + **ACH(경쟁가설분석)** 매트릭스 |
-| **UI / 테스트** | 단일 턴 메신저 | 멀티턴 **Domain Workbench**, 실시간 피드 수집 버튼, `pytest` 핵심·수집 단위 테스트 완비 |
+| **UI / 테스트** | 단일 턴 메신저 | 멀티턴 **Domain Workbench**, 프리셋별 원클릭 피드 수집, `pytest` 핵심·수집 단위 테스트 완비 |
 
 ---
 
@@ -38,7 +38,7 @@ manuka-domain-slm/
 │   ├── config.py          # ModelConfig (Manuka 0611 호환 프리셋 포함), LoRAConfig, DomainType
 │   ├── model.py           # ManukaDomainGPT (GQA, RoPE, QK-Norm, SwiGLU, KV-Cache, LoRALinear)
 │   ├── rag.py             # 무의존성 Hybrid BM25 + TF-IDF RAG (중복 제거·JSONL 영속화)
-│   ├── ingest.py          # OpenDART · BOK ECOS · 공개 OSINT RSS/Atom 자동 수집 및 RAG 인덱서
+│   ├── ingest.py          # OpenDART · BOK ECOS · 국내 공공기관(금융위/한은/통일부/외교부) & 해외 OSINT RSS 자동 수집기
 │   ├── domains.py         # FinanceProtocol & OSINTProtocol (NATO A1~F6 검증, ACH 매트릭스)
 │   ├── train_lora.py      # 순수 PyTorch LoRA SFT 학습기 (응답 토큰 전용 -100 손실 마스킹)
 │   └── train_qlora_hf.py  # 실무 확장용 3B~8B QLoRA 파인튜닝 레시피 (PEFT + TRL)
@@ -46,10 +46,10 @@ manuka-domain-slm/
 │   ├── finance_sft_sample.jsonl  # DART/ECOS/SEC 기반 금융 SFT 샘플
 │   └── osint_sft_sample.jsonl    # AIS/VIIRS/무역통계 기반 OSINT ACH SFT 샘플
 ├── app/
-│   └── workbench.py       # Streamlit 멀티턴 금융·OSINT 워크벤치 (원클릭 피드 수집 포함)
+│   └── workbench.py       # Streamlit 멀티턴 금융·OSINT 워크벤치 (프리셋별 피드 수집 포함)
 ├── tests/
 │   ├── test_core.py       # GQA KV-cache 정합성, LoRA 병합 등가성, RAG, 프로토콜 단위 테스트
-│   └── test_ingest.py     # OpenDART · BOK ECOS · RSS/Atom 파싱 및 부분 장애 내성 테스트
+│   └── test_ingest.py     # OpenDART · BOK ECOS · 국내 공공기관 & 글로벌 RSS/Atom 파싱·도메인 격리 테스트
 ├── pyproject.toml
 ├── requirements.txt
 └── LICENSE (MIT)
@@ -73,22 +73,25 @@ pip install -e . --no-deps
 pytest -v
 ```
 
-### DART · ECOS · 공개 OSINT RSS 자동 수집 및 RAG 적재
+### DART · ECOS · 국내 공공기관 & 해외 OSINT RSS 자동 수집
+
+기본 프리셋(`--rss-preset`)으로 국내 공공기관(금융위원회 보도자료/보도설명, 한국은행 보도자료/금융시장 동향/경제전망보고서, 통일부 보도자료/공지사항, 외교부 보도자료)과 해외 OSINT(UN News, ReliefWeb, CSIS)를 선택 수집할 수 있습니다.
 
 ```bash
 # 선택: OpenDART / 한국은행 ECOS API 키 설정 (미설정 시 --skip-dart / --skip-ecos 사용 가능)
 export DART_API_KEY="YOUR_OPENDART_KEY"
 export ECOS_API_KEY="YOUR_ECOS_KEY"
 
-# 수집 결과를 data/rag_corpus.jsonl에 중복 제거 후 자동 저장
+# 전체 수집 (OpenDART + BOK ECOS + 국내 공공기관 RSS + 해외 OSINT RSS)
 python -m manuka_domain.ingest \
   --out data/rag_corpus.jsonl \
+  --rss-preset all \
   --dart-days 7 \
   --ecos-months 6 \
   --rss-limit 10
 
-# API 키 없이 공개 OSINT RSS만 수집할 때
-python -m manuka_domain.ingest --skip-dart --skip-ecos --out data/rag_corpus.jsonl
+# API 키 없이 국내 공공기관(금융위·한은·통일부·외교부) RSS만 수집
+python -m manuka_domain.ingest --skip-dart --skip-ecos --rss-preset kr_public --out data/rag_corpus.jsonl
 ```
 
 ### 순수 PyTorch LoRA 파인튜닝 (Manuka 백본 / CPU·GPU 지원)
@@ -127,8 +130,8 @@ streamlit run app/workbench.py
 
 ## 5. 면책 및 윤리 고지 (Disclaimer)
 
-- **금융 도메인**: 본 저장소의 코드와 모델 출력은 공개 공시(DART·SEC) 및 거시경제 지표(BOK ECOS 등)를 정리하는 연구·분석 도구이며, 특정 금융상품의 매수·매도를 권유하는 투자 자문이 아닙니다.
-- **국가정보(OSINT) 도메인**: 본 도구는 합법적으로 공개된 출처(Open-Source Intelligence: 위성 야간조도, 공개 AIS 항적, 관세청·연구기관 공개 통계, 국제기구·싱크탱크 공개 RSS 등)의 교차 검증 및 가설 분석(ACH)만을 목적으로 합니다. 비공개·기밀 정보 처리나 불법 정보 수집을 지원하지 않습니다.
+- **금융 도메인**: 본 저장소의 코드와 모델 출력은 공개 공시(DART·SEC) 및 거시경제 지표(BOK ECOS, 금융위원회·한국은행 공개 보도자료 등)를 정리하는 연구·분석 도구이며, 특정 금융상품의 매수·매도를 권유하는 투자 자문이 아닙니다.
+- **국가정보(OSINT) 도메인**: 본 도구는 합법적으로 공개된 출처(Open-Source Intelligence: 통일부·외교부 공개 보도자료, 위성 야간조도, 공개 AIS 항적, 국제기구·싱크탱크 공개 RSS 등)의 교차 검증 및 가설 분석(ACH)만을 목적으로 합니다. 비공개·기밀 정보 처리나 불법 정보 수집을 지원하지 않습니다.
 
 ## 6. 출처 (Attribution)
 

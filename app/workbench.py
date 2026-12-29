@@ -10,7 +10,13 @@ import streamlit as st
 
 from manuka_domain.config import DomainType
 from manuka_domain.domains import FinanceProtocol, OSINTProtocol, evaluate_admiralty_code
-from manuka_domain.ingest import DARTFetcher, ECOSFetcher, IngestionPipeline, OSINTRSSFetcher
+from manuka_domain.ingest import (
+    DARTFetcher,
+    ECOSFetcher,
+    IngestionPipeline,
+    OSINTRSSFetcher,
+    get_feed_presets,
+)
 from manuka_domain.rag import Document, HybridRAG
 
 st.set_page_config(page_title="Manuka Domain Workbench", layout="wide")
@@ -81,17 +87,28 @@ with st.sidebar:
     st.info(f"어댑터 상태: {'로드 가능' if adapter_exists else '미생성 (RAG + 프로토콜 미리보기 모드)'}")
 
     st.divider()
-    st.subheader("자동 수집 파이프라인 (DART · ECOS · OSINT RSS)")
+    st.subheader("자동 수집 파이프라인 (DART · ECOS · 공공 RSS)")
     st.caption(f"현재 적재된 RAG 문서 수: {len(st.session_state.rag.documents)}건")
+    rss_preset = st.selectbox(
+        "RSS 피드 프리셋",
+        options=["all", "kr_public", "kr_finance", "kr_osint", "global_osint"],
+        format_func=lambda k: {
+            "all": "전체 (국내 공공 + 해외 OSINT)",
+            "kr_public": "국내 공공기관 (금융위·한은·통일부·외교부)",
+            "kr_finance": "국내 금융 공공 (금융위원회·한국은행)",
+            "kr_osint": "국내 외교·통일 (통일부·외교부)",
+            "global_osint": "해외 OSINT (UN·ReliefWeb·CSIS)",
+        }[k],
+    )
     dart_key = st.text_input("DART_API_KEY (선택)", value=os.getenv("DART_API_KEY", ""), type="password")
     ecos_key = st.text_input("ECOS_API_KEY (선택)", value=os.getenv("ECOS_API_KEY", ""), type="password")
     if st.button("공개 피드 수집 및 RAG 자동 적재"):
         pipeline = IngestionPipeline(
             dart=DARTFetcher(api_key=dart_key) if dart_key else None,
             ecos=ECOSFetcher(api_key=ecos_key) if ecos_key else None,
-            osint_rss=OSINTRSSFetcher(),
+            osint_rss=OSINTRSSFetcher(feeds=get_feed_presets(rss_preset)),
         )
-        with st.spinner("DART / ECOS / OSINT RSS 수집 중..."):
+        with st.spinner("DART / ECOS / 공공 RSS 수집 중..."):
             report = pipeline.ingest_into_rag(
                 st.session_state.rag,
                 save_path=Path("data/rag_corpus.jsonl"),

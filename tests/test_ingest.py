@@ -1,4 +1,4 @@
-"""Offline unit tests for OpenDART, BOK ECOS, and OSINT RSS/Atom ingestion pipeline."""
+"""Offline unit tests for OpenDART, BOK ECOS, Korean public & global OSINT RSS/Atom ingestion."""
 
 from __future__ import annotations
 
@@ -8,13 +8,20 @@ from pathlib import Path
 import pytest
 
 from manuka_domain.config import DomainType
+from manuka_domain.domains import evaluate_admiralty_code
 from manuka_domain.ingest import (
+    ALL_DEFAULT_FEEDS,
+    DEFAULT_OSINT_FEEDS,
+    KOREAN_FINANCE_FEEDS,
+    KOREAN_OSINT_FEEDS,
+    KOREAN_PUBLIC_FEEDS,
     DARTFetcher,
     ECOSFetcher,
     ECOSSeriesSpec,
     IngestionPipeline,
     OSINTRSSFetcher,
     RSSFeedSpec,
+    get_feed_presets,
 )
 from manuka_domain.rag import HybridRAG
 
@@ -69,6 +76,34 @@ SAMPLE_ATOM_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 </feed>
 """
 
+SAMPLE_FSC_RSS_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>금융위원회 보도자료</title>
+    <item>
+      <title>가계부채 관리 강화 및 스트레스 DSR 3단계 시행 안내</title>
+      <link>https://www.fsc.go.kr/no010101/99901</link>
+      <description><![CDATA[<p>금융위원회는 <b>스트레스 DSR</b> 적용 범위를 확대한다.</p>]]></description>
+      <pubDate>Tue, 29 Dec 2026 09:00:00 +0900</pubDate>
+    </item>
+  </channel>
+</rss>
+""".encode("utf-8")
+
+SAMPLE_MOU_RSS_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>통일부 보도자료</title>
+    <item>
+      <title>2026년 4분기 북한 경제·사회 동향 공개 브리핑</title>
+      <link>https://unikorea.go.kr/web/unikorea/bbs/99902</link>
+      <description><![CDATA[접경지역 물가 및 비공식 시장 동향을 공개 자료 기준으로 정리했다.]]></description>
+      <pubDate>Tue, 29 Dec 2026 10:00:00 +0900</pubDate>
+    </item>
+  </channel>
+</rss>
+""".encode("utf-8")
+
 
 def test_dart_fetcher_parses_disclosures() -> None:
     def fake_fetch(url: str, timeout: float) -> bytes:
@@ -117,6 +152,72 @@ def test_osint_rss_and_atom_parsing_and_admiralty() -> None:
 
     with pytest.raises(ValueError):
         RSSFeedSpec(name="Bad", url="https://example.org/bad", admiralty_code="Z9")
+
+
+def test_korean_public_institution_presets_integrity() -> None:
+    assert len(KOREAN_FINANCE_FEEDS) >= 5
+    assert len(KOREAN_OSINT_FEEDS) >= 3
+    assert len(KOREAN_PUBLIC_FEEDS) == len(KOREAN_FINANCE_FEEDS) + len(KOREAN_OSINT_FEEDS)
+    assert len(ALL_DEFAULT_FEEDS) == len(KOREAN_PUBLIC_FEEDS) + len(DEFAULT_OSINT_FEEDS)
+
+    seen_urls = set()
+    for spec in ALL_DEFAULT_FEEDS:
+        assert spec.url.startswith("https://"), f"Non-HTTPS feed URL: {spec.url}"
+        assert spec.url not in seen_urls, f"Duplicate feed URL: {spec.url}"
+        seen_urls.add(spec.url)
+        if spec.domain == DomainType.OSINT.value:
+            rating = evaluate_admiralty_code(spec.admiralty_code)
+            assert rating.code == spec.admiralty_code
+        else:
+            assert spec.domain == DomainType.FINANCE.value
+
+    names = {s.name for s in KOREAN_PUBLIC_FEEDS}
+    assert "금융위원회 보도자료" in names
+    assert "한국은행 보도자료" in names
+    assert "통일부 보도자료" in names
+    assert "외교부 보도자료" in names
+
+    assert len(get_feed_presets("kr_public")) == len(KOREAN_PUBLIC_FEEDS)
+    assert len(get_feed_presets("kr_finance")) == len(KOREAN_FINANCE_FEEDS)
+    assert len(get_feed_presets("kr_osint")) == len(KOREAN_OSINT_FEEDS)
+    assert len(get_feed_presets("global_osint")) == len(DEFAULT_OSINT_FEEDS)
+    assert len(get_feed_presets("all")) == len(ALL_DEFAULT_FEEDS)
+
+    with pytest.raises(ValueError):
+        get_feed_presets("nonexistent_preset")
+
+
+def test_korean_public_rss_domain_separation_in_rag() -> None:
+    fsc_spec = KOREAN_FINANCE_FEEDS[0]
+    mou_spec = KOREAN_OSINT_FEEDS[0]
+
+    def fake_fetch(url: str, timeout: float) -> bytes:
+        if "fsc.go.kr" in url:
+            return SAMPLE_FSC_RSS_XML
+        if "unikorea.go.kr" in url:
+            return SAMPLE_MOU_RSS_XML
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    fetcher = OSINTRSSFetcher(feeds=[fsc_spec, mou_spec], http_fetch=fake_fetch)
+    docs, errors = fetcher.fetch(limit_per_feed=5)
+    assert not errors
+    assert len(docs) == 2
+
+    rag = HybridRAG()
+    rag.add_documents(docs)
+
+    fin_hits = rag.search("스트레스 DSR 가계부채", domain=DomainType.FINANCE.value)
+    assert len(fin_hits) == 1
+    assert fin_hits[0][0].source == "금융위원회 보도자료"
+    assert fin_hits[0][0].admiralty_code == ""
+
+    osint_hits = rag.search("북한 경제 비공식 시장", domain=DomainType.OSINT.value)
+    assert len(osint_hits) == 1
+    assert osint_hits[0][0].source == "통일부 보도자료"
+    assert osint_hits[0][0].admiralty_code == "A2"
+
+    # Cross-domain isolation: finance query should not leak OSINT document
+    assert rag.search("북한 비공식 시장", domain=DomainType.FINANCE.value) == []
 
 
 def test_pipeline_partial_failure_dedup_and_rag_roundtrip(tmp_path: Path) -> None:

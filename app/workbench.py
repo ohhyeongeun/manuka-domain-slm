@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import os
 from pathlib import Path
 from typing import List, Tuple
 
@@ -10,6 +10,7 @@ import streamlit as st
 
 from manuka_domain.config import DomainType
 from manuka_domain.domains import FinanceProtocol, OSINTProtocol, evaluate_admiralty_code
+from manuka_domain.ingest import DARTFetcher, ECOSFetcher, IngestionPipeline, OSINTRSSFetcher
 from manuka_domain.rag import Document, HybridRAG
 
 st.set_page_config(page_title="Manuka Domain Workbench", layout="wide")
@@ -17,6 +18,10 @@ st.set_page_config(page_title="Manuka Domain Workbench", layout="wide")
 
 def _load_default_rag() -> HybridRAG:
     rag = HybridRAG()
+    corpus_path = Path("data/rag_corpus.jsonl")
+    if corpus_path.exists():
+        rag.load_jsonl(corpus_path)
+
     rag.add_documents(
         [
             Document(
@@ -76,7 +81,27 @@ with st.sidebar:
     st.info(f"어댑터 상태: {'로드 가능' if adapter_exists else '미생성 (RAG + 프로토콜 미리보기 모드)'}")
 
     st.divider()
-    st.subheader("RAG 문서 추가")
+    st.subheader("자동 수집 파이프라인 (DART · ECOS · OSINT RSS)")
+    st.caption(f"현재 적재된 RAG 문서 수: {len(st.session_state.rag.documents)}건")
+    dart_key = st.text_input("DART_API_KEY (선택)", value=os.getenv("DART_API_KEY", ""), type="password")
+    ecos_key = st.text_input("ECOS_API_KEY (선택)", value=os.getenv("ECOS_API_KEY", ""), type="password")
+    if st.button("공개 피드 수집 및 RAG 자동 적재"):
+        pipeline = IngestionPipeline(
+            dart=DARTFetcher(api_key=dart_key) if dart_key else None,
+            ecos=ECOSFetcher(api_key=ecos_key) if ecos_key else None,
+            osint_rss=OSINTRSSFetcher(),
+        )
+        with st.spinner("DART / ECOS / OSINT RSS 수집 중..."):
+            report = pipeline.ingest_into_rag(
+                st.session_state.rag,
+                save_path=Path("data/rag_corpus.jsonl"),
+            )
+        st.success(f"신규 {report.added_count}건 적재 완료 ({report.counts_by_source})")
+        if report.errors:
+            st.warning(f"일부 출처 수집 실패: {report.errors}")
+
+    st.divider()
+    st.subheader("RAG 문서 수동 추가")
     new_title = st.text_input("문서 제목")
     new_source = st.text_input("출처 (예: DART, BOK, VIIRS)")
     new_code = st.text_input("NATO 등급 (OSINT 전용, 예: B2)", value="B2" if active_domain == DomainType.OSINT else "")

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from pathlib import Path
+from typing import Dict, List, Set, Tuple
 
 from .config import DomainType
 
@@ -35,13 +37,18 @@ class HybridRAG:
         self.k1 = k1
         self.b = b
         self.documents: List[Document] = []
+        self._seen_ids: Set[str] = set()
         self._doc_tokens: List[List[str]] = []
         self._doc_tf: List[Counter] = []
         self._df: Counter = Counter()
         self._avg_dl: float = 0.0
 
-    def add_documents(self, docs: List[Document]) -> None:
+    def add_documents(self, docs: List[Document]) -> int:
+        added = 0
         for doc in docs:
+            if doc.doc_id in self._seen_ids:
+                continue
+            self._seen_ids.add(doc.doc_id)
             tokens = _tokenize(f"{doc.title} {doc.content}")
             self.documents.append(doc)
             self._doc_tokens.append(tokens)
@@ -49,8 +56,53 @@ class HybridRAG:
             self._doc_tf.append(tf)
             for term in tf:
                 self._df[term] += 1
+            added += 1
         total_len = sum(len(t) for t in self._doc_tokens)
         self._avg_dl = total_len / max(len(self.documents), 1)
+        return added
+
+    def save_jsonl(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as f:
+            for doc in self.documents:
+                f.write(
+                    json.dumps(
+                        {
+                            "doc_id": doc.doc_id,
+                            "title": doc.title,
+                            "content": doc.content,
+                            "source": doc.source,
+                            "domain": doc.domain,
+                            "admiralty_code": doc.admiralty_code,
+                            "metadata": doc.metadata,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+    def load_jsonl(self, path: Path) -> int:
+        if not path.exists():
+            return 0
+        loaded: List[Document] = []
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                loaded.append(
+                    Document(
+                        doc_id=row["doc_id"],
+                        title=row["title"],
+                        content=row["content"],
+                        source=row["source"],
+                        domain=row.get("domain", DomainType.FINANCE.value),
+                        admiralty_code=row.get("admiralty_code", ""),
+                        metadata=row.get("metadata", {}),
+                    )
+                )
+        return self.add_documents(loaded)
 
     def _idf(self, term: str) -> float:
         n_docs = len(self.documents)

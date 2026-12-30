@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import streamlit as st
 
 from manuka_domain.config import DomainType
 from manuka_domain.domains import FinanceProtocol, OSINTProtocol, evaluate_admiralty_code
+from manuka_domain.inference import GenerationConfig, ManukaDomainGenerator
 from manuka_domain.ingest import (
     DARTFetcher,
     ECOSFetcher,
@@ -20,6 +22,35 @@ from manuka_domain.ingest import (
 from manuka_domain.rag import Document, HybridRAG
 
 st.set_page_config(page_title="Manuka Domain Workbench", layout="wide")
+
+
+def _file_sig(path_str: str) -> Tuple[str, float]:
+    if not path_str:
+        return ("", 0.0)
+    p = Path(path_str)
+    if p.is_file():
+        return (str(p.resolve()), p.stat().st_mtime)
+    return (path_str, 0.0)
+
+
+@st.cache_resource(show_spinner="ManukaDomainGPT + LoRA 어댑터 로드 중...")
+def _load_cached_generator(
+    base_sig: Tuple[str, float],
+    adapter_sig: Tuple[str, float],
+    spm_sig: Tuple[str, float],
+    device: str,
+    merge_adapter: bool,
+) -> ManukaDomainGenerator:
+    base_ckpt = base_sig[0] if base_sig[1] > 0 else None
+    adapter_path = adapter_sig[0] if adapter_sig[1] > 0 else None
+    spm_path = spm_sig[0] if spm_sig[1] > 0 else None
+    return ManukaDomainGenerator.from_paths(
+        base_ckpt=base_ckpt,
+        adapter_path=adapter_path,
+        spm_path=spm_path,
+        device=device,
+        merge_adapter=merge_adapter,
+    )
 
 
 def _load_default_rag() -> HybridRAG:
@@ -71,10 +102,10 @@ if "history" not in st.session_state:
     st.session_state.history = []
 
 st.title("Manuka Domain Workbench (Finance · OSINT)")
-st.caption("Chika1472/manuka-chat 고도화 · Multi-turn · GQA · LoRA Adapter · Hybrid RAG")
+st.caption("Chika1472/manuka-chat 고도화 · Multi-turn · GQA · LoRA Adapter · KV-Cache Streaming · Hybrid RAG")
 
 with st.sidebar:
-    st.header("도메인 & 어댑터 설정")
+    st.header("도메인 & 추론 엔진 설정")
     domain_choice = st.radio(
         "활성 도메인",
         options=[DomainType.FINANCE.value, DomainType.OSINT.value],
@@ -82,9 +113,64 @@ with st.sidebar:
     )
     active_domain = DomainType(domain_choice)
 
-    adapter_path = st.text_input("LoRA Adapter 경로 (선택)", value=f"checkpoints/adapters/lora_{active_domain.value}.pt")
-    adapter_exists = Path(adapter_path).exists()
-    st.info(f"어댑터 상태: {'로드 가능' if adapter_exists else '미생성 (RAG + 프로토콜 미리보기 모드)'}")
+    base_ckpt_input = st.text_input("Base Checkpoint (model.pt, 선택)", value="model/manuka-model-0611/model.pt")
+    adapter_input = st.text_input(
+        "LoRA Adapter (.pt, 선택)",
+        value=f"checkpoints/adapters/lora_{active_domain.value}.pt",
+    )
+    spm_input = st.text_input("SentencePiece (.model, 선택)", value="model/manuka-model-0611/spm32k.model")
+
+    base_exists = Path(base_ckpt_input).is_file()
+    adapter_exists = Path(adapter_input).is_file()
+    spm_exists = Path(spm_input).is_file()
+    has_weights = base_exists or adapter_exists
+
+    engine_mode = st.radio(
+        "생성 모드",
+        options=["kv_cache", "protocol_preview"],
+        index=0 if has_weights else 1,
+        format_func=lambda m: "KV-Cache 모델 추론 (ManukaDomainGPT + LoRA)" if m == "kv_cache" else "RAG 프로토콜 브리핑 미리보기",
+    )
+
+    device_choice = st.selectbox("실행 장치", options=["auto", "cpu", "cuda"], index=0)
+    merge_adapter = st.checkbox("LoRA 가중치 병합 추론 (merge_lora)", value=True)
+
+    st.caption(
+        f"Base: {'OK' if base_exists else '미감지'} · "
+        f"LoRA: {'OK' if adapter_exists else '미감지'} · "
+        f"SPM: {'OK' if spm_exists else 'Byte Fallback'}"
+    )
+
+    with st.expander("샘플링 파라미터", expanded=False):
+        max_new_tokens = st.slider("Max new tokens", min_value=16, max_value=512, value=160, step=16)
+        temperature = st.slider("Temperature", min_value=0.0, max_value=1.5, value=0.72, step=0.02)
+        top_p = st.slider("Top-p", min_value=0.1, max_value=1.0, value=0.88, step=0.02)
+        top_k = st.slider("Top-k", min_value=0, max_value=200, value=60, step=5)
+        repetition_penalty = st.slider("Repetition penalty", min_value=1.0, max_value=1.5, value=1.12, step=0.02)
+        no_repeat_ngram = st.slider("No-repeat n-gram", min_value=0, max_value=8, value=4, step=1)
+        use_seed = st.checkbox("고정 시드 사용", value=False)
+        seed_val: Optional[int] = st.number_input("Seed", min_value=0, max_value=2**31 - 1, value=42) if use_seed else None
+
+    generator: Optional[ManukaDomainGenerator] = None
+    if engine_mode == "kv_cache":
+        try:
+            generator = _load_cached_generator(
+                _file_sig(base_ckpt_input),
+                _file_sig(adapter_input),
+                _file_sig(spm_input),
+                device_choice,
+                merge_adapter,
+            )
+            info = generator.info()
+            st.success(
+                f"로드 완료 · {info['parameters']:,} params · "
+                f"GQA {info['n_heads']}:{info['n_kv_heads']} · "
+                f"ctx {info['max_seq_len']} · {info['device']}"
+            )
+            if not (info["base_ckpt_loaded"] or info["adapter_loaded"]):
+                st.warning("체크포인트 파일이 없어 초기화된 경량 모델로 테스트 추론합니다. `train_lora`로 어댑터를 학습해 주세요.")
+        except Exception as err:  # noqa: BLE001
+            st.error(f"모델 로드 실패: {err}")
 
     st.divider()
     st.subheader("자동 수집 파이프라인 (DART · ECOS · 공공 RSS)")
@@ -167,32 +253,55 @@ if user_query:
     rag: HybridRAG = st.session_state.rag
     hits = rag.search(user_query, top_k=3, domain=active_domain.value)
     grounded_prompt = rag.build_grounded_prompt(user_query, domain=active_domain, history=pairs)
+    disclaimer = FinanceProtocol.DISCLAIMER if active_domain == DomainType.FINANCE else OSINTProtocol.DISCLAIMER
 
-    if active_domain == DomainType.FINANCE:
-        reply = FinanceProtocol.format_briefing(
-            headline=user_query,
-            key_metrics=[f"{d.title}: {d.content}" for d, _ in hits] or ["매칭된 내부 공시/지표 없음 (추가 근거 필요)"],
-            risks=["단일 지표 편향 주의 — 최신 DART/ECOS 원문 교차 확인 권장"],
-            sources=[d.source for d, _ in hits] or ["없음"],
-        )
-    else:
-        top_code = hits[0][0].admiralty_code if hits and hits[0][0].admiralty_code else "F6"
-        reply = OSINTProtocol.format_briefing(
-            topic=user_query,
-            admiralty_code=top_code,
-            hypotheses=[
-                {
-                    "name": "H1: 주요 공개 지표 기반 추정",
-                    "supporting": hits[0][0].content if hits else "공개 출처 근거 부족",
-                    "contradicting": "단일 시점 관측 한계",
-                    "assessment": "추가 교차 검증 필요",
-                }
-            ],
-            evidence=[f"[{d.source}] {d.title}" for d, _ in hits] or ["공개 출처 문서 미등록"],
-        )
-
-    st.session_state.history.append(("assistant", reply))
     with st.chat_message("assistant"):
-        st.markdown(reply)
+        if engine_mode == "kv_cache" and generator is not None:
+            gen_cfg = GenerationConfig(
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                no_repeat_ngram_size=no_repeat_ngram,
+                seed=seed_val,
+            )
+            start_t = time.perf_counter()
+            streamed_text = st.write_stream(generator.stream_generate(grounded_prompt, gen_cfg=gen_cfg))
+            elapsed = time.perf_counter() - start_t
+            generated_str = str(streamed_text or "").strip() or "(생성된 토큰이 없습니다)"
+            reply = f"{generated_str}\n\n{disclaimer}"
+            st.caption(
+                f"KV-Cache · {elapsed:.2f}s · {generator.device} · "
+                f"LoRA={'ON' if generator.adapter_loaded else 'OFF'} · "
+                f"Tokenizer={generator.tokenizer.name}"
+            )
+        else:
+            if active_domain == DomainType.FINANCE:
+                reply = FinanceProtocol.format_briefing(
+                    headline=user_query,
+                    key_metrics=[f"{d.title}: {d.content}" for d, _ in hits] or ["매칭된 내부 공시/지표 없음 (추가 근거 필요)"],
+                    risks=["단일 지표 편향 주의 — 최신 DART/ECOS 원문 교차 확인 권장"],
+                    sources=[d.source for d, _ in hits] or ["없음"],
+                )
+            else:
+                top_code = hits[0][0].admiralty_code if hits and hits[0][0].admiralty_code else "F6"
+                reply = OSINTProtocol.format_briefing(
+                    topic=user_query,
+                    admiralty_code=top_code,
+                    hypotheses=[
+                        {
+                            "name": "H1: 주요 공개 지표 기반 추정",
+                            "supporting": hits[0][0].content if hits else "공개 출처 근거 부족",
+                            "contradicting": "단일 시점 관측 한계",
+                            "assessment": "추가 교차 검증 필요",
+                        }
+                    ],
+                    evidence=[f"[{d.source}] {d.title}" for d, _ in hits] or ["공개 출처 문서 미등록"],
+                )
+            st.markdown(reply)
+
         with st.expander("모델 입력용 Grounded Prompt (Multi-turn + RAG) 확인"):
             st.code(grounded_prompt, language="text")
+
+    st.session_state.history.append(("assistant", reply))

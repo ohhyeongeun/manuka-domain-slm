@@ -24,9 +24,10 @@
 | :--- | :--- | :--- |
 | **어텐션 / 문맥** | MHA (`n_kv_heads == n_heads`), 512 토큰, 단일 턴 | **GQA (`n_kv_heads < n_heads`)**, 최대 **2048 토큰(NTK RoPE 스케일링)**, **Multi-turn** |
 | **도메인 적응** | 전체 가중치 SFT | 외부 의존성 없는 **순수 PyTorch `LoRALinear` 주입·병합(`merge_lora`)** + 3B~8B용 **QLoRA 브리지** |
+| **추론 엔진** | 단일 턴 정적 생성 | **KV-Cache 스트리밍 생성기(`ManukaDomainGenerator`)** + Base/LoRA/SentencePiece 자동 로드·캐싱 |
 | **지식 근거성** | 모델 가중치 단독 생성 | **Hybrid RAG (BM25 + TF-IDF Cosine)** + **OpenDART · BOK ECOS · 국내 공공기관(금융위·한은·통일부·외교부) & 해외 OSINT RSS 자동 수집기** |
 | **도메인 프로토콜** | 일상 구어체 응답 | **Finance**: 공시/지표·리스크 분리 + 비투자자문 면책<br>**OSINT**: **NATO Admiralty Code(A1~F6)** 검증 + **ACH(경쟁가설분석)** 매트릭스 |
-| **UI / 테스트** | 단일 턴 메신저 | 멀티턴 **Domain Workbench**, 프리셋별 원클릭 피드 수집, `pytest` 핵심·수집 단위 테스트 완비 |
+| **UI / 테스트** | 단일 턴 메신저 | 멀티턴 **Domain Workbench**, 실시간 스트리밍 추론 & 프리셋별 피드 수집, `pytest` 단위 테스트 완비 |
 
 ---
 
@@ -37,6 +38,7 @@ manuka-domain-slm/
 ├── manuka_domain/
 │   ├── config.py          # ModelConfig (Manuka 0611 호환 프리셋 포함), LoRAConfig, DomainType
 │   ├── model.py           # ManukaDomainGPT (GQA, RoPE, QK-Norm, SwiGLU, KV-Cache, LoRALinear)
+│   ├── inference.py       # KV-Cache 스트리밍 추론기 (ManukaDomainGenerator, SentencePiece/Byte 토크나이저)
 │   ├── rag.py             # 무의존성 Hybrid BM25 + TF-IDF RAG (중복 제거·JSONL 영속화)
 │   ├── ingest.py          # OpenDART · BOK ECOS · 국내 공공기관(금융위/한은/통일부/외교부) & 해외 OSINT RSS 자동 수집기
 │   ├── domains.py         # FinanceProtocol & OSINTProtocol (NATO A1~F6 검증, ACH 매트릭스)
@@ -46,10 +48,11 @@ manuka-domain-slm/
 │   ├── finance_sft_sample.jsonl  # DART/ECOS/SEC 기반 금융 SFT 샘플
 │   └── osint_sft_sample.jsonl    # AIS/VIIRS/무역통계 기반 OSINT ACH SFT 샘플
 ├── app/
-│   └── workbench.py       # Streamlit 멀티턴 금융·OSINT 워크벤치 (프리셋별 피드 수집 포함)
+│   └── workbench.py       # Streamlit 멀티턴 금융·OSINT 워크벤치 (KV-Cache 실시간 스트리밍 + 피드 수집)
 ├── tests/
 │   ├── test_core.py       # GQA KV-cache 정합성, LoRA 병합 등가성, RAG, 프로토콜 단위 테스트
-│   └── test_ingest.py     # OpenDART · BOK ECOS · 국내 공공기관 & 글로벌 RSS/Atom 파싱·도메인 격리 테스트
+│   ├── test_ingest.py     # OpenDART · BOK ECOS · 국내 공공기관 & 글로벌 RSS/Atom 파싱·도메인 격리 테스트
+│   └── test_inference.py  # LoRA 학습→로드→KV-Cache 스트리밍·병합 등가성·긴 프롬프트 트렁케이션 테스트
 ├── pyproject.toml
 ├── requirements.txt
 └── LICENSE (MIT)
@@ -69,16 +72,14 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 pip install -e . --no-deps
 
-# 핵심 및 수집 파이프라인 단위 테스트 실행
+# 핵심 · 수집 · KV-Cache 추론 전체 단위 테스트 실행
 pytest -v
 ```
 
 ### DART · ECOS · 국내 공공기관 & 해외 OSINT RSS 자동 수집
 
-기본 프리셋(`--rss-preset`)으로 국내 공공기관(금융위원회 보도자료/보도설명, 한국은행 보도자료/금융시장 동향/경제전망보고서, 통일부 보도자료/공지사항, 외교부 보도자료)과 해외 OSINT(UN News, ReliefWeb, CSIS)를 선택 수집할 수 있습니다.
-
 ```bash
-# 선택: OpenDART / 한국은행 ECOS API 키 설정 (미설정 시 --skip-dart / --skip-ecos 사용 가능)
+# 선택: OpenDART / 한국은행 ECOS API 키 설정
 export DART_API_KEY="YOUR_OPENDART_KEY"
 export ECOS_API_KEY="YOUR_ECOS_KEY"
 
@@ -94,20 +95,37 @@ python -m manuka_domain.ingest \
 python -m manuka_domain.ingest --skip-dart --skip-ecos --rss-preset kr_public --out data/rag_corpus.jsonl
 ```
 
-### 순수 PyTorch LoRA 파인튜닝 (Manuka 백본 / CPU·GPU 지원)
+### 순수 PyTorch LoRA 파인튜닝 & 워크벤치 실시간 추론
 
 ```bash
-# 금융 어댑터 학습 (기존 Manuka 0611 체크포인트가 있다면 --base-ckpt 와 --spm 지정)
+# 1) 금융 / OSINT LoRA 어댑터 학습 (Manuka 0611 체크포인트가 있다면 --base-ckpt 와 --spm 지정)
 python -m manuka_domain.train_lora \
   --data data/finance_sft_sample.jsonl \
   --domain finance \
   --epochs 3
 
-# OSINT 어댑터 학습
 python -m manuka_domain.train_lora \
   --data data/osint_sft_sample.jsonl \
   --domain osint \
   --epochs 3
+
+# 2) Streamlit 워크벤치 실행 (사이드바에서 Base/LoRA/SPM 경로 지정 후 KV-Cache 스트리밍 추론)
+streamlit run app/workbench.py
+```
+
+### Python 코드에서 KV-Cache 추론 직접 사용
+
+```python
+from manuka_domain import GenerationConfig, ManukaDomainGenerator
+
+gen = ManukaDomainGenerator.from_paths(
+    base_ckpt="model/manuka-model-0611/model.pt",
+    adapter_path="checkpoints/adapters/lora_finance.pt",
+    spm_path="model/manuka-model-0611/spm32k.model",
+    merge_adapter=True,
+)
+result = gen.generate("한국은행 기준금리 동결 시사점을 브리핑해 줘.", GenerationConfig(seed=42))
+print(result.text, result.token_count, f"{result.elapsed_seconds:.2f}s")
 ```
 
 ### 실무급 3B~8B 모델 QLoRA 파인튜닝 (선택)
@@ -118,12 +136,6 @@ python -m manuka_domain.train_qlora_hf \
   --base-model Qwen/Qwen2.5-3B-Instruct \
   --data data/finance_sft_sample.jsonl \
   --output checkpoints/qlora_finance
-```
-
-### Streamlit 워크벤치 실행
-
-```bash
-streamlit run app/workbench.py
 ```
 
 ---

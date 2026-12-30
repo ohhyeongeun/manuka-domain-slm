@@ -37,6 +37,12 @@ from .ingest import (
 )
 from .model import LoRALinear, ManukaDomainGPT, inject_lora, merge_lora
 from .rag import Document, HybridRAG
+from .train_tokenizer import (
+    DOMAIN_SPECIAL_TOKENS,
+    TokenizerTrainReport,
+    extract_corpus_lines,
+    train_sentencepiece_tokenizer,
+)
 
 __all__ = [
     "DomainType",
@@ -78,4 +84,8 @@ __all__ = [
     "build_sft_dataset",
     "save_sft_jsonl",
     "split_records",
+    "DOMAIN_SPECIAL_TOKENS",
+    "TokenizerTrainReport",
+    "extract_corpus_lines",
+    "train_sentencepiece_tokenizer",
 ]

@@ -23,6 +23,7 @@
 | 영역 | 기존 `manuka-chat` (0527/0611) | 고도화 `manuka-domain-slm` |
 | :--- | :--- | :--- |
 | **어텐션 / 문맥** | MHA (`n_kv_heads == n_heads`), 512 토큰, 단일 턴 | **GQA (`n_kv_heads < n_heads`)**, 최대 **2048 토큰(NTK RoPE 스케일링)**, **Multi-turn** |
+| **토크나이저** | 일반 대화용 SentencePiece | **도메인 특수 토큰(`DOMAIN_SPECIAL_TOKENS`) 원자 등록** SentencePiece Unigram 학습기(`train_tokenizer.py`) |
 | **도메인 적응** | 전체 가중치 SFT | 외부 의존성 없는 **순수 PyTorch `LoRALinear` 주입·병합(`merge_lora`)** + 3B~8B용 **QLoRA 브리지** |
 | **데이터 파이프라인** | 정적 말뭉치 수동 전처리 | **OpenDART · BOK ECOS · 국내 공공기관(금융위·한은·통일부·외교부) & 해외 OSINT RSS 수집기** → **LoRA SFT JSONL 자동 빌더(`dataset_builder.py`)** |
 | **추론 엔진** | 단일 턴 정적 생성 | **KV-Cache 스트리밍 생성기(`ManukaDomainGenerator`)** + Base/LoRA/SentencePiece 자동 로드·캐싱 |
@@ -42,6 +43,7 @@ manuka-domain-slm/
 │   ├── rag.py             # 무의존성 Hybrid BM25 + TF-IDF RAG (중복 제거·JSONL 영속화)
 │   ├── ingest.py          # OpenDART · BOK ECOS · 국내 공공기관(금융위/한은/통일부/외교부) & 해외 OSINT RSS 자동 수집기
 │   ├── dataset_builder.py # RAG 코퍼스(data/rag_corpus.jsonl) → Finance/OSINT LoRA SFT JSONL 자동 빌더
+│   ├── train_tokenizer.py # 도메인 특수 토큰 포함 SentencePiece Unigram 토크나이저 학습기
 │   ├── domains.py         # FinanceProtocol & OSINTProtocol (NATO A1~F6 검증, ACH 매트릭스)
 │   ├── train_lora.py      # 순수 PyTorch LoRA SFT 학습기 (응답 토큰 전용 -100 손실 마스킹)
 │   └── train_qlora_hf.py  # 실무 확장용 3B~8B QLoRA 파인튜닝 레시피 (PEFT + TRL)
@@ -54,6 +56,7 @@ manuka-domain-slm/
 │   ├── test_core.py            # GQA KV-cache 정합성, LoRA 병합 등가성, RAG, 프로토콜 단위 테스트
 │   ├── test_ingest.py          # OpenDART · BOK ECOS · 국내 공공기관 & 글로벌 RSS/Atom 파싱·도메인 격리 테스트
 │   ├── test_dataset_builder.py # RAG 코퍼스 → SFT JSONL 변환, 교차검증 쌍 생성, train_lora 연동 E2E 테스트
+│   ├── test_tokenizer.py       # SentencePiece 도메인 특수 토큰 원자 인코딩 및 LoRA·추론 연동 테스트
 │   └── test_inference.py       # LoRA 학습→로드→KV-Cache 스트리밍·병합 등가성·긴 프롬프트 트렁케이션 테스트
 ├── pyproject.toml
 ├── requirements.txt
@@ -74,7 +77,7 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 pip install -e . --no-deps
 
-# 핵심 · 수집 · 데이터셋 빌더 · KV-Cache 추론 전체 단위 테스트 실행
+# 핵심 · 수집 · 데이터셋 빌더 · 토크나이저 · KV-Cache 추론 전체 단위 테스트 실행
 pytest -v
 ```
 
@@ -97,33 +100,37 @@ python -m manuka_domain.ingest \
 python -m manuka_domain.ingest --skip-dart --skip-ecos --rss-preset kr_public --out data/rag_corpus.jsonl
 ```
 
-### 2단계: 수집된 RAG 코퍼스로 LoRA SFT 데이터셋 자동 생성
+### 2단계: 수집된 RAG 코퍼스로 LoRA SFT 데이터셋 및 도메인 토크나이저 학습
 
 ```bash
-# 금융 / OSINT 전체 SFT 데이터셋 생성 (단일 문서 + 교차 검증 쌍, train/val 분할 포함)
+# 2-1) 금융 / OSINT 전체 SFT 데이터셋 생성 (단일 문서 + 교차 검증 쌍, train/val 분할 포함)
 python -m manuka_domain.dataset_builder \
   --corpus data/rag_corpus.jsonl \
   --out-dir data/sft \
   --domain all \
   --val-ratio 0.1
 
-# 도메인별 개별 생성도 가능 (--domain finance 또는 --domain osint)
-python -m manuka_domain.dataset_builder --corpus data/rag_corpus.jsonl --out-dir data/sft --domain finance
-python -m manuka_domain.dataset_builder --corpus data/rag_corpus.jsonl --out-dir data/sft --domain osint
+# 2-2) 도메인 특수 토큰(<|domain:finance|>, <|domain:osint|>, <|context|>, <|user|>, <|assistant|>) 포함 SentencePiece 학습
+python -m manuka_domain.train_tokenizer \
+  --inputs data/rag_corpus.jsonl data/sft/sft_all.jsonl \
+  --output-dir checkpoints/tokenizer \
+  --vocab-size 32000
 ```
 
 ### 3단계: 순수 PyTorch LoRA 파인튜닝 & 워크벤치 실시간 추론
 
 ```bash
-# 1) 생성된 SFT 데이터셋으로 금융 / OSINT LoRA 어댑터 학습 (Manuka 0611 체크포인트가 있다면 --base-ckpt 와 --spm 지정)
+# 1) 생성된 SFT 데이터셋과 도메인 토크나이저로 금융 / OSINT LoRA 어댑터 학습
 python -m manuka_domain.train_lora \
   --data data/sft/sft_finance_train.jsonl \
   --domain finance \
+  --spm checkpoints/tokenizer/manuka_domain_spm.model \
   --epochs 3
 
 python -m manuka_domain.train_lora \
   --data data/sft/sft_osint_train.jsonl \
   --domain osint \
+  --spm checkpoints/tokenizer/manuka_domain_spm.model \
   --epochs 3
 
 # 2) Streamlit 워크벤치 실행 (사이드바에서 Base/LoRA/SPM 경로 지정 후 KV-Cache 스트리밍 추론)
@@ -138,7 +145,7 @@ from manuka_domain import GenerationConfig, ManukaDomainGenerator
 gen = ManukaDomainGenerator.from_paths(
     base_ckpt="model/manuka-model-0611/model.pt",
     adapter_path="checkpoints/adapters/lora_finance.pt",
-    spm_path="model/manuka-model-0611/spm32k.model",
+    spm_path="checkpoints/tokenizer/manuka_domain_spm.model",
     merge_adapter=True,
 )
 result = gen.generate("한국은행 기준금리 동결 시사점을 브리핑해 줘.", GenerationConfig(seed=42))

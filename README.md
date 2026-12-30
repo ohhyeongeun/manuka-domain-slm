@@ -24,8 +24,8 @@
 | :--- | :--- | :--- |
 | **어텐션 / 문맥** | MHA (`n_kv_heads == n_heads`), 512 토큰, 단일 턴 | **GQA (`n_kv_heads < n_heads`)**, 최대 **2048 토큰(NTK RoPE 스케일링)**, **Multi-turn** |
 | **도메인 적응** | 전체 가중치 SFT | 외부 의존성 없는 **순수 PyTorch `LoRALinear` 주입·병합(`merge_lora`)** + 3B~8B용 **QLoRA 브리지** |
+| **데이터 파이프라인** | 정적 말뭉치 수동 전처리 | **OpenDART · BOK ECOS · 국내 공공기관(금융위·한은·통일부·외교부) & 해외 OSINT RSS 수집기** → **LoRA SFT JSONL 자동 빌더(`dataset_builder.py`)** |
 | **추론 엔진** | 단일 턴 정적 생성 | **KV-Cache 스트리밍 생성기(`ManukaDomainGenerator`)** + Base/LoRA/SentencePiece 자동 로드·캐싱 |
-| **지식 근거성** | 모델 가중치 단독 생성 | **Hybrid RAG (BM25 + TF-IDF Cosine)** + **OpenDART · BOK ECOS · 국내 공공기관(금융위·한은·통일부·외교부) & 해외 OSINT RSS 자동 수집기** |
 | **도메인 프로토콜** | 일상 구어체 응답 | **Finance**: 공시/지표·리스크 분리 + 비투자자문 면책<br>**OSINT**: **NATO Admiralty Code(A1~F6)** 검증 + **ACH(경쟁가설분석)** 매트릭스 |
 | **UI / 테스트** | 단일 턴 메신저 | 멀티턴 **Domain Workbench**, 실시간 스트리밍 추론 & 프리셋별 피드 수집, `pytest` 단위 테스트 완비 |
 
@@ -41,6 +41,7 @@ manuka-domain-slm/
 │   ├── inference.py       # KV-Cache 스트리밍 추론기 (ManukaDomainGenerator, SentencePiece/Byte 토크나이저)
 │   ├── rag.py             # 무의존성 Hybrid BM25 + TF-IDF RAG (중복 제거·JSONL 영속화)
 │   ├── ingest.py          # OpenDART · BOK ECOS · 국내 공공기관(금융위/한은/통일부/외교부) & 해외 OSINT RSS 자동 수집기
+│   ├── dataset_builder.py # RAG 코퍼스(data/rag_corpus.jsonl) → Finance/OSINT LoRA SFT JSONL 자동 빌더
 │   ├── domains.py         # FinanceProtocol & OSINTProtocol (NATO A1~F6 검증, ACH 매트릭스)
 │   ├── train_lora.py      # 순수 PyTorch LoRA SFT 학습기 (응답 토큰 전용 -100 손실 마스킹)
 │   └── train_qlora_hf.py  # 실무 확장용 3B~8B QLoRA 파인튜닝 레시피 (PEFT + TRL)
@@ -50,9 +51,10 @@ manuka-domain-slm/
 ├── app/
 │   └── workbench.py       # Streamlit 멀티턴 금융·OSINT 워크벤치 (KV-Cache 실시간 스트리밍 + 피드 수집)
 ├── tests/
-│   ├── test_core.py       # GQA KV-cache 정합성, LoRA 병합 등가성, RAG, 프로토콜 단위 테스트
-│   ├── test_ingest.py     # OpenDART · BOK ECOS · 국내 공공기관 & 글로벌 RSS/Atom 파싱·도메인 격리 테스트
-│   └── test_inference.py  # LoRA 학습→로드→KV-Cache 스트리밍·병합 등가성·긴 프롬프트 트렁케이션 테스트
+│   ├── test_core.py            # GQA KV-cache 정합성, LoRA 병합 등가성, RAG, 프로토콜 단위 테스트
+│   ├── test_ingest.py          # OpenDART · BOK ECOS · 국내 공공기관 & 글로벌 RSS/Atom 파싱·도메인 격리 테스트
+│   ├── test_dataset_builder.py # RAG 코퍼스 → SFT JSONL 변환, 교차검증 쌍 생성, train_lora 연동 E2E 테스트
+│   └── test_inference.py       # LoRA 학습→로드→KV-Cache 스트리밍·병합 등가성·긴 프롬프트 트렁케이션 테스트
 ├── pyproject.toml
 ├── requirements.txt
 └── LICENSE (MIT)
@@ -72,11 +74,11 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 pip install -e . --no-deps
 
-# 핵심 · 수집 · KV-Cache 추론 전체 단위 테스트 실행
+# 핵심 · 수집 · 데이터셋 빌더 · KV-Cache 추론 전체 단위 테스트 실행
 pytest -v
 ```
 
-### DART · ECOS · 국내 공공기관 & 해외 OSINT RSS 자동 수집
+### 1단계: DART · ECOS · 국내 공공기관 & 해외 OSINT RSS 자동 수집
 
 ```bash
 # 선택: OpenDART / 한국은행 ECOS API 키 설정
@@ -95,17 +97,32 @@ python -m manuka_domain.ingest \
 python -m manuka_domain.ingest --skip-dart --skip-ecos --rss-preset kr_public --out data/rag_corpus.jsonl
 ```
 
-### 순수 PyTorch LoRA 파인튜닝 & 워크벤치 실시간 추론
+### 2단계: 수집된 RAG 코퍼스로 LoRA SFT 데이터셋 자동 생성
 
 ```bash
-# 1) 금융 / OSINT LoRA 어댑터 학습 (Manuka 0611 체크포인트가 있다면 --base-ckpt 와 --spm 지정)
+# 금융 / OSINT 전체 SFT 데이터셋 생성 (단일 문서 + 교차 검증 쌍, train/val 분할 포함)
+python -m manuka_domain.dataset_builder \
+  --corpus data/rag_corpus.jsonl \
+  --out-dir data/sft \
+  --domain all \
+  --val-ratio 0.1
+
+# 도메인별 개별 생성도 가능 (--domain finance 또는 --domain osint)
+python -m manuka_domain.dataset_builder --corpus data/rag_corpus.jsonl --out-dir data/sft --domain finance
+python -m manuka_domain.dataset_builder --corpus data/rag_corpus.jsonl --out-dir data/sft --domain osint
+```
+
+### 3단계: 순수 PyTorch LoRA 파인튜닝 & 워크벤치 실시간 추론
+
+```bash
+# 1) 생성된 SFT 데이터셋으로 금융 / OSINT LoRA 어댑터 학습 (Manuka 0611 체크포인트가 있다면 --base-ckpt 와 --spm 지정)
 python -m manuka_domain.train_lora \
-  --data data/finance_sft_sample.jsonl \
+  --data data/sft/sft_finance_train.jsonl \
   --domain finance \
   --epochs 3
 
 python -m manuka_domain.train_lora \
-  --data data/osint_sft_sample.jsonl \
+  --data data/sft/sft_osint_train.jsonl \
   --domain osint \
   --epochs 3
 
@@ -134,7 +151,7 @@ print(result.text, result.token_count, f"{result.elapsed_seconds:.2f}s")
 pip install -e ".[qlora]"
 python -m manuka_domain.train_qlora_hf \
   --base-model Qwen/Qwen2.5-3B-Instruct \
-  --data data/finance_sft_sample.jsonl \
+  --data data/sft/sft_finance_train.jsonl \
   --output checkpoints/qlora_finance
 ```
 

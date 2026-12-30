@@ -1,6 +1,14 @@
 """Manuka Domain SLM: Pure-PyTorch Finance & OSINT Domain-Adapted Language Model."""
 
 from .config import DomainType, LoRAConfig, ModelConfig
+from .dataset_builder import (
+    DatasetBuildReport,
+    SFTDatasetBuilder,
+    SFTRecord,
+    build_sft_dataset,
+    save_sft_jsonl,
+    split_records,
+)
 from .domains import FinanceProtocol, OSINTProtocol, evaluate_admiralty_code
 from .inference import (
     ByteFallbackTokenizer,
@@ -64,4 +72,10 @@ __all__ = [
     "get_feed_presets",
     "IngestionPipeline",
     "IngestionReport",
+    "SFTRecord",
+    "DatasetBuildReport",
+    "SFTDatasetBuilder",
+    "build_sft_dataset",
+    "save_sft_jsonl",
+    "split_records",
 ]
